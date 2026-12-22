@@ -606,6 +606,11 @@ public final class TextFieldMapper extends FieldMapper {
             index.toXContent(builder, includeDefaults);
             store.toXContent(builder, includeDefaults);
             docValuesParameters.toXContent(builder, includeDefaults);
+            // doc_values only writes itself where the index takes the top-level form; the sub-parameters are then written by their own
+            // serializer checks, and write nothing where doc_values wrote them in its nested form
+            docValuesParameters.multiValue().toXContent(builder, includeDefaults);
+            docValuesParameters.nullability().toXContent(builder, includeDefaults);
+            docValuesParameters.onFailure().toXContent(builder, includeDefaults);
             multiFieldsBuilder.toXContent(builder, params);
             copyTo.toXContent(builder);
             if (sourceKeepMode.isPresent()) {
