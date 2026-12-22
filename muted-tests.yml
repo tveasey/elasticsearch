@@ -118,11 +118,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testSearchWhileRelocating
   issue: https://github.com/elastic/elasticsearch/issues/156465
-- class: org.elasticsearch.xpack.inference.external.http.sender.RequestTaskTests
-  tasks:
-  - :x-pack:plugin:inference:test
-  method: testRequest_ReleasesBytesTrackedByCircuitBreaker_OnTimedListenerTimeout
-  issue: https://github.com/elastic/elasticsearch/issues/156467
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobStoreRepositoryTests
   tasks:
   - :modules:repository-gcs:internalClusterTest

@@ -197,15 +197,16 @@ public class RequestTaskTests extends ESTestCase {
     public void testRequest_ReleasesBytesTrackedByCircuitBreaker_OnTimedListenerTimeout() throws InterruptedException {
         @SuppressWarnings("unchecked")
         ActionListener<InferenceServiceResults> listener = mock(ActionListener.class);
-        var calledOnFailureLatch = new CountDownLatch(1);
         var trackingCircuitBreaker = new TrackingCircuitBreaker("request_task_test");
         var estimatedRamBytesUsed = 100L;
-        var releaseBytes = Releasables.releaseOnce(() -> trackingCircuitBreaker.addWithoutBreaking(-estimatedRamBytesUsed));
 
-        doAnswer(invocation -> {
-            calledOnFailureLatch.countDown();
-            return Void.TYPE;
-        }).when(listener).onFailure(any());
+        // RequestTask releases the bytes after the listener has been notified (ActionListener.runAfter), on the timeout thread.
+        // Wait for the release itself rather than for the onFailure call, otherwise we can observe the breaker before the release.
+        var bytesReleasedLatch = new CountDownLatch(1);
+        var releaseBytes = Releasables.releaseOnce(() -> {
+            trackingCircuitBreaker.addWithoutBreaking(-estimatedRamBytesUsed);
+            bytesReleasedLatch.countDown();
+        });
 
         // Times out after 1 ms
         var requestTask = new RequestTask(
@@ -217,7 +218,7 @@ public class RequestTaskTests extends ESTestCase {
             releaseBytes
         );
 
-        calledOnFailureLatch.await(ESTestCase.TEST_REQUEST_TIMEOUT.millis(), TimeUnit.MILLISECONDS);
+        assertTrue(bytesReleasedLatch.await(ESTestCase.TEST_REQUEST_TIMEOUT.millis(), TimeUnit.MILLISECONDS));
         verify(listener, times(1)).onFailure(any());
         assertTrue(requestTask.hasCompleted());
 
