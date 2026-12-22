@@ -55,9 +55,12 @@ public class RuleUtilsFoldableRefsTests extends ESTestCase {
             AttributeMap<Expression> foldable = foldable(join);
             // A probe row keeps its own columns whether it has a match or not.
             assertThat(kind.toString(), foldable.get(probeConstant.toAttribute()), notNullValue());
-            // Every row of an INNER join has a match, so only there does the build side's constant hold.
+            // Every row of an INNER join has a match, so only there does the build side's constant hold. A build side that is
+            // a query of its own is not walked at all (see IndependentSubqueryJoin#mainScopeChildren), so its constants are
+            // never collected, whatever the join type.
             boolean inner = join.config().type() == JoinTypes.INNER;
-            assertThat(kind.toString(), foldable.get(buildConstant.toAttribute()), inner ? notNullValue() : nullValue());
+            boolean collected = inner && join.buildSideIsSeparateQuery() == false;
+            assertThat(kind.toString(), foldable.get(buildConstant.toAttribute()), collected ? notNullValue() : nullValue());
         }
     }
 
