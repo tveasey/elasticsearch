@@ -60,11 +60,10 @@ public class ActiveReaders {
         if (sessionId.equals(contextId.getSessionId())) {
             return activeReaders.remove(contextId.getId());
         } else {
-            // reader context relocated from another node, also remove the relocation mapping
-            final Long activeReaderKey = relocationMap.get(contextId);
+            // reader context relocated from another node, also remove the relocation mapping. Reading the key and removing the
+            // mapping is one step, so that a concurrent call cannot remove a newer mapping that was added for the same id.
+            final Long activeReaderKey = relocationMap.remove(contextId);
             if (activeReaderKey != null) {
-                // remove the mapping
-                relocationMap.remove(contextId);
                 return activeReaders.remove(activeReaderKey);
             } else {
                 return null;

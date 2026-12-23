@@ -2064,18 +2064,19 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             putRelocatedReaderContext(newKey, readerContext);
 
             // Check that we don't already have a relocation mapping for this context id
-            final Long previous = activeReaders.generateRelocationMapping(contextId, newKey);
-            if (previous != null) {
-                // Another thread already mapped this context id. The map is not shard-specific, so do not reuse that reader
-                // when it belongs to a different shard than the one this call is relocating onto.
-                ReaderContext removed = removeReaderContext(new ShardSearchContextId(sessionId, newKey));
-                removed.close();
-                readerContext = null;
+            while (activeReaders.generateRelocationMapping(contextId, newKey) != null) {
+                // Another thread already mapped this context id, so use its reader and drop ours. That reader can be freed
+                // between the two steps, which removes its mapping, and then we try again to map the id to our own reader.
                 final ReaderContext existing = activeReaders.get(contextId);
                 if (existing != null) {
+                    ReaderContext removed = removeReaderContext(new ShardSearchContextId(sessionId, newKey));
+                    removed.close();
+                    readerContext = null;
+                    // The map is not shard-specific, so do not reuse that reader when it belongs to a different shard than
+                    // the one this call is relocating onto.
                     ensureReaderContextMatchesShard(contextId, existing, shard.shardId());
+                    return existing;
                 }
-                return existing;
             }
             readerContext = null;
             return finalReaderContext;

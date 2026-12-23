@@ -4133,6 +4133,76 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         }
     }
 
+    /**
+     * Two shard requests re-create the same relocated context while it is freed. The request that loses the race for the
+     * relocation mapping must be handed a context, never {@code null}.
+     */
+    public void testRelocatedPitContextCreateRacingWithFreeNeverReturnsNull() throws Exception {
+        assertEquals(0, runRelocatedPitContextRace(2, 1)[0]);
+    }
+
+    /**
+     * Once every request has finished, one free of the relocated id must leave no context behind.
+     */
+    public void testRelocatedPitContextFreeRacingWithCreateLeavesNoOrphan() throws Exception {
+        assertEquals(0, runRelocatedPitContextRace(2, 2)[1]);
+    }
+
+    /**
+     * Re-creates one relocated context from several threads while others free it, through the calls that shard requests and
+     * free requests make.
+     *
+     * @return how many times a creator was handed {@code null}, and how many contexts one last free left behind
+     */
+    private int[] runRelocatedPitContextRace(int creators, int freers) throws Exception {
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        IndexService indexService = createIndex("index");
+        IndexShard shard = indexService.getShard(0);
+        assertEquals(0, searchService.getActiveContexts());
+        ShardSearchContextId id = new ShardSearchContextId("otherSessionId", randomNonNegativeLong(), null);
+        AtomicBoolean stop = new AtomicBoolean();
+        AtomicInteger nulls = new AtomicInteger();
+        List<Thread> creatorThreads = new ArrayList<>();
+        for (int i = 0; i < creators; i++) {
+            creatorThreads.add(new Thread(() -> {
+                for (int j = 0; j < 5000; j++) {
+                    SearcherSupplier searcherSupplier = shard.acquireExternalSearcherSupplier(SplitShardCountSummary.IRRELEVANT);
+                    ReaderContext context = searchService.createAndPutRelocatedPitContext(
+                        id,
+                        indexService,
+                        shard,
+                        searcherSupplier,
+                        TimeValue.timeValueMinutes(5).millis(),
+                        null,
+                        SplitShardCountSummary.IRRELEVANT
+                    );
+                    if (context == null) {
+                        nulls.incrementAndGet();
+                    }
+                }
+            }));
+        }
+        List<Thread> freerThreads = new ArrayList<>();
+        for (int i = 0; i < freers; i++) {
+            freerThreads.add(new Thread(() -> {
+                while (stop.get() == false) {
+                    searchService.freeReaderContext(id);
+                }
+            }));
+        }
+        freerThreads.forEach(Thread::start);
+        creatorThreads.forEach(Thread::start);
+        for (Thread thread : creatorThreads) {
+            thread.join();
+        }
+        stop.set(true);
+        for (Thread thread : freerThreads) {
+            thread.join();
+        }
+        searchService.freeReaderContext(id);
+        return new int[] { nulls.get(), searchService.getActiveContexts() };
+    }
+
     public void testCreateAndPutRelocatedPitContextRejectsDifferentShard() {
         SearchService searchService = getInstanceFromNode(SearchService.class);
         IndexService indexA = createIndex("index-a");
