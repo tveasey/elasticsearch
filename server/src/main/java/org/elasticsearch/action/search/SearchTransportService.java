@@ -689,9 +689,13 @@ public class SearchTransportService {
             channel.sendResponse(SearchFreeContextResponse.of(freed));
         };
         final Executor freeContextExecutor = searchService.getFreeContextExecutor();
+        // Requests that free contexts are small and are how a node under memory pressure gets resources back, so they must not be
+        // rejected by the in-flight requests circuit breaker. Their bytes are still counted against it.
         transportService.registerRequestHandler(
             FREE_CONTEXT_SCROLL_ACTION_NAME,
             freeContextExecutor,
+            false,
+            false,
             ScrollFreeContextRequest::new,
             freeContextHandler
         );
@@ -704,7 +708,7 @@ public class SearchTransportService {
         );
 
         // TODO: remove this handler once the lowest compatible version stops using it
-        transportService.registerRequestHandler(FREE_CONTEXT_ACTION_NAME, freeContextExecutor, in -> {
+        transportService.registerRequestHandler(FREE_CONTEXT_ACTION_NAME, freeContextExecutor, false, false, in -> {
             var res = new ScrollFreeContextRequest(in);
             // this handler exists for BwC purposes only, we don't need the original indices to free the context
             OriginalIndices.readOriginalIndices(in);
@@ -762,6 +766,8 @@ public class SearchTransportService {
         transportService.registerRequestHandler(
             CLEAR_SCROLL_CONTEXTS_ACTION_NAME,
             freeContextExecutor,
+            false,
+            false,
             ClearScrollContextsRequest::new,
             (request, channel, task) -> {
                 searchService.freeAllScrollContexts();
