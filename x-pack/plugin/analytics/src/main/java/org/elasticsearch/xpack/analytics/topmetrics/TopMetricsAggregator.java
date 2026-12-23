@@ -423,7 +423,16 @@ class TopMetricsAggregator extends NumericMetricsAggregator.MultiValue {
             }
             valuesSource = (ValuesSource.Bytes.WithOrdinals) config.getValuesSource();
             segmentResolve = bigArrays.newObjectArray(size);
-            segmentOrds = bigArrays.newLongArray(size, false);
+            boolean success = false;
+            try {
+                segmentOrds = bigArrays.newLongArray(size, false);
+                success = true;
+            } finally {
+                if (success == false) {
+                    // Nobody is handed this object if the constructor throws, so nobody else can release the first array.
+                    Releasables.close(segmentResolve);
+                }
+            }
         }
 
         @Override

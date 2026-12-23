@@ -9,8 +9,13 @@ package org.elasticsearch.xpack.analytics.topmetrics;
 
 import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.time.DateFormatter;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.fielddata.SortedNumericDoubleValues;
 import org.elasticsearch.index.fielddata.SortedNumericLongValues;
@@ -223,6 +228,29 @@ public class TopMetricsAggregatorMetricsTests extends ESTestCase {
             randomFrom(DocValueFormat.RAW, new DocValueFormat.Decimal("####.####")),
             true
         );
+    }
+
+    /**
+     * Builds the holder for a string metric under every breaker limit that is too small for it. Whichever of its
+     * allocations trips the breaker, nothing may stay reserved: the holder is never handed to anyone who could close it.
+     */
+    public void testStringValuesReleasedWhenBreakerTrips() throws IOException {
+        ValuesSourceConfig config = toConfig(mock(SortedSetDocValues.class));
+        for (long limit = 0; limit < 10_000; limit++) {
+            MockBigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofBytes(limit));
+            CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+            MetricValues values;
+            try {
+                values = TopMetricsAggregator.buildMetricValues(REGISTRY, bigArrays, 10, config.fieldContext().field(), config);
+            } catch (CircuitBreakingException e) {
+                assertThat("bytes still reserved after tripping at limit [" + limit + "]", breaker.getUsed(), equalTo(0L));
+                continue;
+            }
+            values.close();
+            assertThat(breaker.getUsed(), equalTo(0L));
+            return;
+        }
+        fail("never built the values");
     }
 
     private ValuesSourceConfig toConfig(SortedSetDocValues values) throws IOException {
