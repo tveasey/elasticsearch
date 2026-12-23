@@ -59,27 +59,37 @@ public class TaskCancellationService {
         this.transportService = transportService;
         this.taskManager = transportService.getTaskManager();
         this.deduplicator = new ResultDeduplicator<>(transportService.getThreadPool().getThreadContext());
+        // These requests are small and are how a node under memory pressure gets rid of work, so they must not be rejected by the
+        // in-flight requests circuit breaker. Their bytes are still counted against it.
         transportService.registerRequestHandler(
             BAN_PARENT_ACTION_NAME,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            false,
+            false,
             BanParentTaskRequest::new,
             new BanParentRequestHandler()
         );
         transportService.registerRequestHandler(
             REMOTE_CLUSTER_BAN_PARENT_ACTION_NAME,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            false,
+            false,
             BanParentTaskRequest::new,
             new BanParentRequestHandler()
         );
         transportService.registerRequestHandler(
             CANCEL_CHILD_ACTION_NAME,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            false,
+            false,
             CancelChildRequest::new,
             new CancelChildRequestHandler()
         );
         transportService.registerRequestHandler(
             REMOTE_CLUSTER_CANCEL_CHILD_ACTION_NAME,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            false,
+            false,
             CancelChildRequest::new,
             new CancelChildRequestHandler()
         );

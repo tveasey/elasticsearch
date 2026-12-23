@@ -24,8 +24,10 @@ import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.GroupedActionListener;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.util.CollectionUtils;
@@ -33,6 +35,7 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -153,6 +156,63 @@ public class CancellableTasksIT extends ESIntegTestCase {
         beforeExecuteLatches.get(request).countDown();
         for (TestRequest subReq : request.subRequests) {
             allowEntireRequest(subReq);
+        }
+    }
+
+    /**
+     * A node whose in-flight requests breaker is over its limit must still accept the ban that cancels its child tasks: the request is
+     * tiny and cancelling is how the node gets its memory back.
+     */
+    public void testChildCancelledWhileInFlightBreakerIsTripped() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        final List<DiscoveryNode> nodes = new ArrayList<>(clusterService().state().nodes().stream().toList());
+        final DiscoveryNode rootNode = nodes.get(0);
+        final DiscoveryNode childNode = nodes.get(1);
+        final TestRequest childRequest = new TestRequest(idGenerator++, childNode, List.of(), false);
+        final TestRequest rootRequest = new TestRequest(idGenerator++, rootNode, List.of(childRequest), false);
+        for (TestRequest request : List.of(childRequest, rootRequest)) {
+            beforeSendLatches.put(request, new CountDownLatch(1));
+            arrivedLatches.put(request, new CountDownLatch(1));
+            beforeExecuteLatches.put(request, new CountDownLatch(1));
+            completedLatches.put(request, new CountDownLatch(1));
+        }
+        final Client rootClient = client(rootNode.getName());
+        final ActionFuture<TestResponse> rootTaskFuture = rootClient.execute(TransportTestAction.ACTION, rootRequest);
+        beforeSendLatches.get(childRequest).countDown();
+        assertTrue(arrivedLatches.get(childRequest).await(60, TimeUnit.SECONDS));
+        final TaskId rootTaskId = getRootTaskId(rootRequest);
+
+        final TaskManager childTaskManager = internalCluster().getInstance(TransportService.class, childNode.getName()).getTaskManager();
+        final CancellableTask childTask = (CancellableTask) childTaskManager.getTasks()
+            .values()
+            .stream()
+            .filter(t -> t.getDescription().equals(childRequest.taskDescription()))
+            .findFirst()
+            .orElseThrow();
+
+        final CircuitBreaker inFlight = internalCluster().getInstance(CircuitBreakerService.class, childNode.getName())
+            .getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
+        assumeTrue("needs a real in-flight requests breaker", inFlight.getLimit() > 0);
+        final long held = inFlight.getLimit();
+        final long trippedBefore = inFlight.getTrippedCount();
+        inFlight.addWithoutBreaking(held);
+        try {
+            rootClient.admin().cluster().prepareCancelTasks().setTargetTaskId(rootTaskId).waitForCompletion(false).get();
+            try {
+                assertBusy(() -> assertTrue("child task should be cancelled", childTask.isCancelled()), 10, TimeUnit.SECONDS);
+            } catch (AssertionError e) {
+                throw new AssertionError(
+                    "child not cancelled; in-flight breaker tripped ["
+                        + (inFlight.getTrippedCount() - trippedBefore)
+                        + "] times, bans on child node "
+                        + childTaskManager.getBannedTaskIds(),
+                    e
+                );
+            }
+        } finally {
+            inFlight.addWithoutBreaking(-held);
+            allowEntireRequest(rootRequest);
+            waitForRootTask(rootTaskFuture);
         }
     }
 
