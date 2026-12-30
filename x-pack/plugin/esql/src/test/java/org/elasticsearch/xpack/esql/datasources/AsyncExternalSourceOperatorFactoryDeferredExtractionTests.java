@@ -705,6 +705,128 @@ public class AsyncExternalSourceOperatorFactoryDeferredExtractionTests extends E
         assertNull(AsyncExternalSourceOperatorFactory.stripRowPosition(null));
     }
 
+    /**
+     * A driver is built source first, then the operators after it. If one of those throws before the extract operator exists,
+     * the driver supplier closes the source and nothing else: there is no extract operator to close the registry the source's
+     * producer created. The per-query resource must still be released.
+     */
+    public void testDeferredExtractionRunsOnCloseWhenDriverConstructionFailsAfterTheSource() throws Exception {
+        AtomicInteger readCount = new AtomicInteger();
+        AtomicInteger extractorsCreated = new AtomicInteger();
+        FormatReader_RowPositionEmitting reader = new FormatReader_RowPositionEmitting(readCount, extractorsCreated, 2);
+
+        List<StorageEntry> entries = List.of(new StorageEntry(StoragePath.of("s3://bucket/data/f.parquet"), 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+        StubStorageProvider storageProvider = new StubStorageProvider();
+        StoragePath path = StoragePath.of("s3://bucket/data/f.parquet");
+        List<Attribute> attributes = List.of(field("value", DataType.INTEGER), field(ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG));
+
+        DriverContext driverContext = mock(DriverContext.class);
+        when(driverContext.blockFactory()).thenReturn(BLOCK_FACTORY);
+        doAnswer(inv -> null).when(driverContext).addAsyncAction();
+        doAnswer(inv -> null).when(driverContext).removeAsyncAction();
+
+        AtomicInteger onCloseCalls = new AtomicInteger();
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            storageProvider,
+            reader,
+            path,
+            attributes,
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).fileList(fileList).deferredExtraction(true).onClose(() -> onCloseCalls.incrementAndGet()).build();
+
+        // What the driver supplier does when an operator factory after the source throws: the source is closed, nothing else.
+        SourceOperator operator = factory.get(driverContext);
+        assertEquals("the producer must have opened the file for this to test anything", 1, extractorsCreated.get());
+        operator.close();
+
+        assertEquals("the per-query resource is released once the failed driver's source is closed", 1, onCloseCalls.get());
+    }
+
+    /**
+     * The same failed driver, with the producer running where it usually does: on another thread, after the source was closed.
+     */
+    public void testDeferredExtractionRunsOnCloseWhenProducerStartsAfterTheFailedDriverClosedTheSource() throws Exception {
+        AtomicInteger readCount = new AtomicInteger();
+        AtomicInteger extractorsCreated = new AtomicInteger();
+        FormatReader_RowPositionEmitting reader = new FormatReader_RowPositionEmitting(readCount, extractorsCreated, 2);
+
+        List<StorageEntry> entries = List.of(new StorageEntry(StoragePath.of("s3://bucket/data/f.parquet"), 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+        StubStorageProvider storageProvider = new StubStorageProvider();
+        StoragePath path = StoragePath.of("s3://bucket/data/f.parquet");
+        List<Attribute> attributes = List.of(field("value", DataType.INTEGER), field(ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG));
+
+        DriverContext driverContext = mock(DriverContext.class);
+        when(driverContext.blockFactory()).thenReturn(BLOCK_FACTORY);
+        doAnswer(inv -> null).when(driverContext).addAsyncAction();
+        doAnswer(inv -> null).when(driverContext).removeAsyncAction();
+
+        AtomicInteger onCloseCalls = new AtomicInteger();
+        Deque<Runnable> producerTasks = new ArrayDeque<>();
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            storageProvider,
+            reader,
+            path,
+            attributes,
+            100,
+            10,
+            producerTasks::add
+        ).fileList(fileList).deferredExtraction(true).onClose(() -> onCloseCalls.incrementAndGet()).build();
+
+        SourceOperator operator = factory.get(driverContext);
+        operator.close();
+        for (Runnable task = producerTasks.poll(); task != null; task = producerTasks.poll()) {
+            task.run();
+        }
+
+        assertEquals("the per-query resource is released once the producer of the failed driver has finished", 1, onCloseCalls.get());
+    }
+
+    /**
+     * The same failed driver, closed while the producer is opening its first file: the reader has returned and the extractor
+     * is not registered yet. The producer must be refused, and must end without creating a registry nobody will close.
+     */
+    public void testDeferredExtractionRunsOnCloseWhenTheFailedDriverClosesTheSourceWhileTheProducerOpensAFile() throws Exception {
+        AtomicInteger readCount = new AtomicInteger();
+        AtomicInteger extractorsCreated = new AtomicInteger();
+        FormatReader_RowPositionEmitting reader = new FormatReader_RowPositionEmitting(readCount, extractorsCreated, 2);
+
+        List<StorageEntry> entries = List.of(new StorageEntry(StoragePath.of("s3://bucket/data/f.parquet"), 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+        StoragePath path = StoragePath.of("s3://bucket/data/f.parquet");
+        List<Attribute> attributes = List.of(field("value", DataType.INTEGER), field(ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG));
+
+        DriverContext driverContext = mock(DriverContext.class);
+        when(driverContext.blockFactory()).thenReturn(BLOCK_FACTORY);
+        doAnswer(inv -> null).when(driverContext).addAsyncAction();
+        doAnswer(inv -> null).when(driverContext).removeAsyncAction();
+
+        AtomicInteger onCloseCalls = new AtomicInteger();
+        Deque<Runnable> producerTasks = new ArrayDeque<>();
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubStorageProvider(),
+            reader,
+            path,
+            attributes,
+            100,
+            10,
+            producerTasks::add
+        ).fileList(fileList).deferredExtraction(true).onClose(() -> onCloseCalls.incrementAndGet()).build();
+
+        AtomicReference<SourceOperator> operator = new AtomicReference<>();
+        reader.onRead(unit -> operator.get().close());
+        operator.set(factory.get(driverContext));
+        for (Runnable task = producerTasks.poll(); task != null; task = producerTasks.poll()) {
+            task.run();
+        }
+
+        assertEquals("the producer must have opened the file for this to test anything", 1, readCount.get());
+        assertEquals("the per-query resource is released once the producer of the failed driver has finished", 1, onCloseCalls.get());
+    }
+
     public void testDeferredExtractionDefersOnCloseUntilRegistryCloses() throws Exception {
         // The bug this regression-tests: with deferredExtraction enabled, the factory used to
         // close its onClose (the per-query concurrency budget) the moment the last source operator

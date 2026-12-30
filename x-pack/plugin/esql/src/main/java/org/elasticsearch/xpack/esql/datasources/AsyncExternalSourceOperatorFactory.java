@@ -412,6 +412,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * factory created from the same driver context.
      */
     private final Map<DriverContext, SourceExtractors> sourceExtractorsPerDriver = new ConcurrentHashMap<>();
+    /**
+     * Drivers whose registry has been handed to an {@link ExternalFieldExtractOperator}, which closes it. A driver's pipeline is
+     * built source first, so its source can be closed before any extract operator exists if building a later operator fails.
+     * The source then closes the registry itself. See {@link #closeRegistryWithoutExtractOperator}.
+     */
+    private final Set<DriverContext> driversWithExtractOperator = ConcurrentHashMap.newKeySet();
 
     /**
      * One budget shared across every driver this factory hands out, so the informational-warning
@@ -1064,7 +1070,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 }
                 liveBuffers.remove(buffer);
                 notifyCaughtUp();
-                Releasables.close(producerMemory, this::releaseOperator);
+                Releasables.close(() -> closeRegistryWithoutExtractOperator(driverContext), producerMemory, this::releaseOperator);
             });
             driverContext.addAsyncAction();
             // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
@@ -1184,11 +1190,35 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     @Override
     public SourceExtractors sourceExtractorsFor(DriverContext driverContext) {
+        // This is the extract operator's way in. From here on that operator owns closing the registry.
+        driversWithExtractOperator.add(driverContext);
+        return registryFor(driverContext);
+    }
+
+    /**
+     * The driver's registry, created on first use by whichever side gets here first: the source's producer registering an
+     * extractor, or the extract operator's factory through {@link #sourceExtractorsFor}.
+     */
+    private SourceExtractors registryFor(DriverContext driverContext) {
         return sourceExtractorsPerDriver.computeIfAbsent(driverContext, ctx -> {
             SourceExtractors registry = new SourceExtractors();
             attachOnCloseToRegistry(registry);
             return registry;
         });
+    }
+
+    /**
+     * Closes the driver's registry when its source operator is closed and no extract operator ever took the registry, which is
+     * what happens when building an operator after the source fails. Nothing else would close it, and the ref it holds would
+     * keep {@link #onClose} from ever running. If the producer has not created the registry yet, a closed one is left in its
+     * place so that a producer still opening a file is refused when it comes to register its extractor.
+     */
+    private void closeRegistryWithoutExtractOperator(DriverContext driverContext) {
+        if (deferredExtraction == false || driversWithExtractOperator.contains(driverContext)) {
+            return;
+        }
+        // A registry created here takes no ref: it exists only to be closed.
+        sourceExtractorsPerDriver.computeIfAbsent(driverContext, ctx -> new SourceExtractors()).close();
     }
 
     /**
@@ -1249,7 +1279,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private int registerExtractorFromProducer(ColumnExtractorProducer producer, DriverContext driverContext) throws IOException {
         ColumnExtractor extractor = producer.createColumnExtractor(driverThreadInformationalWarningSink(driverContext));
         try {
-            return sourceExtractorsFor(driverContext).register(extractor);
+            return registryFor(driverContext).register(extractor);
         } catch (Exception e) {
             Releasables.closeWhileHandlingException(extractor);
             throw e;
