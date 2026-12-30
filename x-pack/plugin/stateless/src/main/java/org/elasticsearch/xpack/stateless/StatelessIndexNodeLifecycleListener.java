@@ -169,7 +169,9 @@ class StatelessIndexNodeLifecycleListener implements IndexEventListener {
 
     @Override
     public void afterIndexShardClosed(ShardId shardId, IndexShard indexShard, Settings indexSettings) {
-        if (indexShard != null) {
+        // A shard is registered in afterIndexShardCreated. If creating it failed before that, it is closed without ever having been
+        // registered and there is nothing of it to release here.
+        if (indexShard != null && statelessCommitService.isRegistered(shardId)) {
             // A shard that completed its recovery must be registered
             assert localTranslogReplicator.isRegistered(shardId) || indexShard.recoveryState().getStage() != RecoveryState.Stage.DONE
                 : shardId + " not registered with translog replicator in recovery stage " + indexShard.recoveryState().getStage();

@@ -1317,6 +1317,13 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         commitState.close();
     }
 
+    /**
+     * Whether the shard is registered. A shard whose creation failed before it was registered is still closed, and its store with it.
+     */
+    public boolean isRegistered(ShardId shardId) {
+        return shardsCommitsStates.containsKey(shardId);
+    }
+
     public boolean isShardClosed(ShardId shardId) {
         return getSafe(shardsCommitsStates, shardId).isClosed();
     }
@@ -1327,7 +1334,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
     public void unregister(ShardId shardId) {
         ShardCommitState removed = shardsCommitsStates.remove(shardId);
-        assert removed != null : shardId + " not registered";
+        if (removed == null) {
+            // Shards register once they are created, so a shard whose creation failed after its store was created (for instance
+            // because its state could not be written) was never registered and has nothing to release
+            return;
+        }
         assert removed.isClosed();
         removed.unregistered();
         // We don't need to track pending deletes after this as we expect any relocation to be completed before unregistering.
