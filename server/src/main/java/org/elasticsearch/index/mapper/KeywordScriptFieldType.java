@@ -220,8 +220,10 @@ public final class KeywordScriptFieldType extends AbstractScriptFieldType<String
             name(),
             lowerTerm == null ? null : BytesRefs.toString(lowerTerm),
             upperTerm == null ? null : BytesRefs.toString(upperTerm),
-            includeLower,
-            includeUpper
+            // An open bound has no value to include or exclude. Callers differ in what they pass for it, for example ES|QL
+            // passes false for the open side of kw > "a", so treat it as inclusive, which is what the query requires.
+            lowerTerm == null || includeLower,
+            upperTerm == null || includeUpper
         );
     }
 

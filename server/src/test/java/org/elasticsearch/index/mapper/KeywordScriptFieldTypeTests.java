@@ -281,6 +281,19 @@ public class KeywordScriptFieldTypeTests extends AbstractScriptFieldTypeTestCase
                     searcher.count(simpleMappedFieldType().rangeQuery(null, null, true, true, null, null, null, mockContext())),
                     equalTo(3)
                 );
+                // The include flag of an open bound is ignored
+                assertThat(
+                    searcher.count(simpleMappedFieldType().rangeQuery(null, "d", false, false, null, null, null, mockContext())),
+                    equalTo(2)
+                );
+                assertThat(
+                    searcher.count(simpleMappedFieldType().rangeQuery("cat", null, false, false, null, null, null, mockContext())),
+                    equalTo(2)
+                );
+                assertThat(
+                    searcher.count(simpleMappedFieldType().rangeQuery(null, null, false, false, null, null, null, mockContext())),
+                    equalTo(3)
+                );
             }
         }
     }
