@@ -1736,3 +1736,27 @@ ROW n = COALESCE(null), nk = null::keyword, ni = null::integer, nd = null::doubl
 mul:integer|div:unsigned_long|mod:unsigned_long|neg:null|to_string:keyword|to_integer:integer|to_ip:ip|sqrt:double|round:null|copy_sign:null|scalb:double|greatest:null|mv_median:null|mv_mad:null|mv_percentile:null|extract_null:long|diff_null:integer|v_cosine:double|st_x:double|format_null:keyword|parse_null:date|st_geohash:geohash|diff_unit:integer|extract_part:long|parse_format:date|split:keyword|hash:keyword|mv_sort:integer|repeat:keyword|mv_slice:integer|st_buffer:geo_shape|format_format:keyword
 null       |null             |null             |null    |null             |null              |null     |null       |null      |null          |null        |null         |null          |null      |null              |null             |null             |null            |null        |null               |null          |null                |null             |null             |null              |null         |null        |null           |null          |null            |null               |null
 ;
+
+nullInConjunctionUnderNot
+required_capability: fix_filter_null_folding_under_not
+// gender IS NULL AND <null> is false for every row with a gender, so NOT of it keeps those rows
+FROM employees
+| WHERE NOT (gender IS NULL AND LENGTH(gender) > 0)
+| STATS c = COUNT(*)
+;
+
+c:long
+90
+;
+
+nullInDisjunctionUnderNot
+required_capability: fix_filter_null_folding_under_not
+// gender IS NOT NULL OR null is null, not false, for the rows without a gender, so NOT of it keeps no row
+FROM employees
+| WHERE NOT (gender IS NOT NULL OR null)
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;

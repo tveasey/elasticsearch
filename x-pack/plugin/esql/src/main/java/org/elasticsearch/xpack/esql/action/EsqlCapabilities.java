@@ -5492,6 +5492,13 @@ public class EsqlCapabilities {
          */
         FIX_SCORE_FILTER_PUSHDOWN,
 
+        /**
+         * A {@code WHERE} folded {@code x AND null} to {@code null} and {@code x OR null} to {@code x} anywhere in its
+         * condition. That is only right where the result reaches the filter through {@code AND} and {@code OR} alone:
+         * under {@code NOT}, for example, {@code WHERE NOT (a IS NULL AND LENGTH(a) > 0)} returned no rows.
+         */
+        FIX_FILTER_NULL_FOLDING_UNDER_NOT,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;
