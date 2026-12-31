@@ -78,6 +78,8 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
      * Saves and runs listeners after DesiredBalance computations complete.
      */
     private final PendingListenersQueue pendingListenersQueue;
+    /** Makes taking an index and queueing its listener in {@link #allocate} atomic with the reset in {@link #onNoLongerMaster}. */
+    private final Object indexMutex = new Object();
     /**
      * Each reroute request gets assigned a monotonically increasing sequence number. Many reroute requests may arrive before the balancer
      * asynchronously runs a computation. The balancer will use the latest request and save this sequence number to track back to the
@@ -350,12 +352,19 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
 
         computationsSubmitted.inc();
 
-        var index = indexGenerator.incrementAndGet();
-        logger.debug("Executing allocate for [{}]", index);
+        final long index;
         // This captures the listener even if the surrounding cluster state update fails (e.g. it is not committed because the master
         // steps down). The listener is then still completed by a later convergence or failed by onNoLongerMaster, so callers must
         // handle it completing independently of the outcome of the cluster state update.
-        pendingListenersQueue.add(index, listener);
+        //
+        // The index is taken and the listener queued as one step with respect to onNoLongerMaster, which runs on the applier thread.
+        // Otherwise it could reset the index and drain the queue in between, leaving behind a listener that nothing fails, and
+        // whose index from before the reset then holds back every listener queued after this node is elected again.
+        synchronized (indexMutex) {
+            index = indexGenerator.incrementAndGet();
+            pendingListenersQueue.add(index, listener);
+        }
+        logger.debug("Executing allocate for [{}]", index);
         // This can only run on master, so unset not-master if exists
         if (currentDesiredBalanceRef.compareAndSet(DesiredBalance.NOT_MASTER, DesiredBalance.BECOME_MASTER_INITIAL)) {
             logger.debug("initialized desired balance for becoming master");
@@ -546,7 +555,13 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
     }
 
     private void onNoLongerMaster() {
-        if (indexGenerator.getAndSet(-1) != -1) {
+        final boolean wasMaster;
+        synchronized (indexMutex) {
+            wasMaster = indexGenerator.getAndSet(-1) != -1;
+        }
+        // The listeners are failed outside the mutex. One queued by a concurrent allocate after the reset is either failed here too
+        // or has an index of the new sequence, so a later not-master state fails it.
+        if (wasMaster) {
             currentDesiredBalanceRef.set(DesiredBalance.NOT_MASTER);
             pendingListenersQueue.completeAllAsNotMaster();
             pendingDesiredBalanceMoves.clear();

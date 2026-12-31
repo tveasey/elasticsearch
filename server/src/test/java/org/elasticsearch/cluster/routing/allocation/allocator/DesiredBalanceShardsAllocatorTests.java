@@ -10,6 +10,7 @@
 package org.elasticsearch.cluster.routing.allocation.allocator;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionTestUtils;
@@ -22,6 +23,7 @@ import org.elasticsearch.cluster.ClusterStateUpdateTask;
 import org.elasticsearch.cluster.ESAllocationTestCase;
 import org.elasticsearch.cluster.NodeUsageStatsForThreadPools;
 import org.elasticsearch.cluster.NodeUsageStatsForThreadPools.ThreadPoolUsageStats;
+import org.elasticsearch.cluster.NotMasterException;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.block.ClusterBlocks;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -66,6 +68,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
@@ -92,6 +95,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
@@ -1102,6 +1106,120 @@ public class DesiredBalanceShardsAllocatorTests extends ESAllocationTestCase {
             // ClusterInfo is updated from the new polling and no adjustment is applied onto the new ClusterInfo due to no movement since
             rerouteAndWait(service, clusterService, "reroute-after-new-cluster-info-polled");
             assertThat(clusterInfoUsedByAllocator.get(), equalTo(clusterInfoRef.get()));
+        } finally {
+            clusterService.close();
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * A reroute can be running on the master thread when the applier thread applies a state in which this node is no longer the
+     * master. Whatever the order, the reroute's listener must be completed, and must not hold back the listeners of reroutes that
+     * run once this node is elected again. The master thread is stopped while it logs that it is executing the allocation, until
+     * the not-master state has been applied.
+     */
+    @TestLogging(
+        value = "org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceShardsAllocator:DEBUG",
+        reason = "the test stops the master thread in a debug log message of allocate"
+    )
+    public void testListenerCompletedWhenNoLongerMasterDuringAllocate() {
+        var node1 = newNode(LOCAL_NODE_ID);
+        var node2 = newNode(OTHER_NODE_ID);
+
+        var shardId = new ShardId("test-index", UUIDs.randomBase64UUID(), 0);
+        var index = createIndexWithOneShardNoReplicas(shardId.getIndexName());
+        final var initialState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(node1).add(node2).localNodeId(node1.getId()).masterNodeId(node1.getId()))
+            .metadata(Metadata.builder().put(index, false).build())
+            .routingTable(RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY).addAsNew(index).build())
+            .build();
+
+        var threadPool = new TestThreadPool(getTestName());
+        var clusterService = ClusterServiceUtils.createClusterService(initialState, threadPool);
+
+        var delegateAllocator = createShardsAllocator();
+        var desiredBalanceComputer = new DesiredBalanceComputer(
+            createBuiltInClusterSettings(),
+            threadPool,
+            delegateAllocator,
+            TEST_ONLY_EXPLAINER
+        );
+        var desiredBalanceShardsAllocator = new DesiredBalanceShardsAllocator(
+            delegateAllocator,
+            threadPool,
+            clusterService,
+            desiredBalanceComputer,
+            (reconcilerClusterState, rerouteStrategy) -> reconcilerClusterState,
+            EMPTY_NODE_ALLOCATION_STATS,
+            DesiredBalanceMetrics.NOOP,
+            AllocationBalancingRoundMetrics.NOOP,
+            new ShardRelocationOrder.DefaultOrder()
+        );
+
+        var service = createAllocationService(desiredBalanceShardsAllocator, createGatewayAllocator());
+
+        final var stopNextAllocate = new AtomicBoolean();
+        final var allocateStopped = new CountDownLatch(1);
+        final var notMasterApplied = new CountDownLatch(1);
+        try (var mockLog = MockLog.capture(DesiredBalanceShardsAllocator.class)) {
+            mockLog.addExpectation(new MockLog.LoggingExpectation() {
+                @Override
+                public void match(LogEvent event) {
+                    if (event.getMessage().getFormattedMessage().startsWith("Executing allocate for")
+                        && stopNextAllocate.compareAndSet(true, false)) {
+                        allocateStopped.countDown();
+                        safeAwait(notMasterApplied);
+                    }
+                }
+
+                @Override
+                public void assertMatched() {
+                    assertThat("allocate was not stopped", allocateStopped.getCount(), equalTo(0L));
+                }
+            });
+
+            // a few reroutes first, so that the stopped one does not have the first index of the sequence
+            rerouteAndWait(service, clusterService, "reroute-0");
+            rerouteAndWait(service, clusterService, "reroute-1");
+            rerouteAndWait(service, clusterService, "reroute-2");
+
+            final var rerouteListener = new SubscribableListener<Void>();
+            stopNextAllocate.set(true);
+            clusterService.getMasterService().submitUnbatchedStateUpdateTask("stopped", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) {
+                    service.reroute(currentState, "stopped", rerouteListener);
+                    // this node stood down while the task was running, so its result is not published
+                    throw new NotMasterException("no longer master");
+                }
+
+                @Override
+                public void onFailure(Exception e) {}
+            });
+            safeAwait(allocateStopped);
+
+            final var masterState = clusterService.state();
+            ClusterServiceUtils.setState(
+                clusterService,
+                ClusterState.builder(masterState)
+                    .nodes(DiscoveryNodes.builder(masterState.getNodes()).localNodeId(node1.getId()).masterNodeId(node2.getId()))
+                    .build()
+            );
+            notMasterApplied.countDown();
+
+            // completed either way: failed by the not-master state, or by the next one if it was queued after the reset
+            final var notMasterState = clusterService.state();
+            ClusterServiceUtils.setState(clusterService, ClusterState.builder(notMasterState).incrementVersion().build());
+            assertThat(safeAwaitFailure(rerouteListener), instanceOf(NotMasterException.class));
+
+            ClusterServiceUtils.setState(
+                clusterService,
+                ClusterState.builder(clusterService.state())
+                    .nodes(DiscoveryNodes.builder(notMasterState.getNodes()).localNodeId(node1.getId()).masterNodeId(node1.getId()))
+                    .build()
+            );
+            rerouteAndWait(service, clusterService, "elected-again");
+            mockLog.assertAllExpectationsMatched();
         } finally {
             clusterService.close();
             terminate(threadPool);
