@@ -603,20 +603,17 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
         // Short circuit the shard level request with the existing shard failure.
         if (shortCircuitShardFailures.containsKey(shardId)) {
-            handleShardFailure(
-                bulkShardRequest,
-                clusterService.state().metadata().getProject(projectId),
-                shortCircuitShardFailures.get(shardId)
-            );
+            handleShardFailure(bulkShardRequest, currentProjectOrNull(projectId), shortCircuitShardFailures.get(shardId));
             releaseOnFinish.close();
         } else {
             client.execute(TransportShardBulkAction.TYPE, bulkShardRequest, new ActionListener<>() {
                 // Lazily get the project metadata to avoid keeping it around longer than it is needed
                 private ProjectMetadata projectMetadata = null;
 
+                @Nullable
                 private ProjectMetadata getProjectMetadata() {
                     if (projectMetadata == null) {
-                        projectMetadata = clusterService.state().metadata().getProject(projectId);
+                        projectMetadata = currentProjectOrNull(projectId);
                     }
                     return projectMetadata;
                 }
@@ -675,7 +672,17 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         }
     }
 
-    private void handleShardFailure(BulkShardRequest bulkShardRequest, ProjectMetadata projectMetadata, Exception e) {
+    /**
+     * The project as it is in the latest cluster state, or {@code null} if it has been removed since the shard requests were
+     * dispatched. This is called while handling shard responses, which must always complete the bulk, so a project that is gone
+     * must not be an exception here: its documents are failed without a failure store to redirect them to.
+     */
+    @Nullable
+    private ProjectMetadata currentProjectOrNull(ProjectId projectId) {
+        return clusterService.state().metadata().projects().get(projectId);
+    }
+
+    private void handleShardFailure(BulkShardRequest bulkShardRequest, @Nullable ProjectMetadata projectMetadata, Exception e) {
         // create failures for all relevant requests
         for (BulkItemRequest request : bulkShardRequest.items()) {
             DocWriteRequest<?> docWriteRequest = request.request();
@@ -697,7 +704,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
      */
     private IndexDocFailureStoreStatus processFailure(
         BulkItemRequest bulkItemRequest,
-        ProjectMetadata projectMetadata,
+        @Nullable ProjectMetadata projectMetadata,
         BulkItemResponse.Failure failure
     ) {
         var error = ExceptionsHelper.unwrapCause(failure.getCause());
@@ -784,7 +791,11 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
      * @param project project metadata for resolving index abstractions
      * @return a data stream if the write request points to a data stream, or {@code null} if it does not
      */
-    private static DataStream getRedirectTargetCandidate(DocWriteRequest<?> docWriteRequest, ProjectMetadata project) {
+    private static DataStream getRedirectTargetCandidate(DocWriteRequest<?> docWriteRequest, @Nullable ProjectMetadata project) {
+        if (project == null) {
+            // The project has been removed, and its data streams with it
+            return null;
+        }
         // If there is no index abstraction, then the request is using a pattern of some sort, which data streams do not support
         IndexAbstraction ia = project.getIndicesLookup().get(docWriteRequest.index());
         return DataStream.resolveDataStream(ia, project);

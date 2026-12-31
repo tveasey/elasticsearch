@@ -47,6 +47,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
+import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -66,6 +67,7 @@ import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
@@ -220,6 +222,8 @@ public class BulkOperationTests extends ESTestCase {
         .build();
 
     private final ProjectId projectId = randomProjectIdOrDefault();
+    /** If set, the cluster state the operation sees instead of the one it started with. */
+    private volatile ClusterState stateAfterDispatch;
     private final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
         .putProjectMetadata(
             ProjectMetadata.builder(projectId)
@@ -779,6 +783,33 @@ public class BulkOperationTests extends ESTestCase {
             .orElseThrow(() -> new AssertionError("Could not find failed item"));
         assertThat(failedItem.getFailure().getCause(), is(instanceOf(MapperException.class)));
         assertThat(failedItem.getFailure().getCause().getMessage(), is(equalTo("test")));
+    }
+
+    /**
+     * If the project is removed while the shard requests are in flight and they then fail, the bulk must still complete, with
+     * every document failed. The shard responses arrive on another thread, as they do from the transport layer.
+     */
+    public void testBulkCompletesWhenProjectRemovedBeforeShardFailure() {
+        assumeFalse("the default project is never removed", ProjectId.DEFAULT.equals(projectId));
+        BulkRequest bulkRequest = new BulkRequest();
+        bulkRequest.add(new IndexRequest(indexName).id("1").source(Map.of("key", "val")));
+        bulkRequest.add(new IndexRequest(indexName).id("3").source(Map.of("key", "val")));
+
+        ClusterState withoutProject = ClusterState.builder(clusterState)
+            .metadata(Metadata.builder(clusterState.metadata()).removeProject(projectId))
+            .routingTable(GlobalRoutingTable.builder(clusterState.globalRoutingTable()).removeProject(projectId).build())
+            .build();
+        NodeClient client = getNodeClient((request, listener) -> threadPool.generic().execute(() -> {
+            stateAfterDispatch = withoutProject;
+            listener.onFailure(new IndexNotFoundException(indexName));
+        }));
+
+        BulkResponse bulkItemResponses = safeAwait(l -> newBulkOperation(client, bulkRequest, l).run());
+        assertThat(bulkItemResponses.getItems().length, equalTo(2));
+        for (BulkItemResponse item : bulkItemResponses.getItems()) {
+            assertThat(item.isFailed(), is(true));
+            assertThat(item.getFailure().getCause(), is(instanceOf(IndexNotFoundException.class)));
+        }
     }
 
     /**
@@ -2077,7 +2108,8 @@ public class BulkOperationTests extends ESTestCase {
         final DiscoveryNode mockNode = mock(DiscoveryNode.class);
         when(mockNode.getId()).thenReturn(randomAlphaOfLength(10));
         final ClusterService clusterService = mock(ClusterService.class);
-        when(clusterService.state()).thenReturn(state);
+        // A test can move the cluster on while shard requests are in flight by setting stateAfterDispatch
+        when(clusterService.state()).thenAnswer(invocation -> stateAfterDispatch != null ? stateAfterDispatch : state);
         when(clusterService.localNode()).thenReturn(mockNode);
         when(clusterService.getSettings()).thenReturn(Settings.EMPTY);
 
