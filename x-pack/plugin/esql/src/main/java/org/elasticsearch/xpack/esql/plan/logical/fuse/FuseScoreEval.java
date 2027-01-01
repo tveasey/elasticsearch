@@ -123,7 +123,11 @@ public class FuseScoreEval extends UnaryPlan
         }
 
         FuseScoreEval rrf = (FuseScoreEval) obj;
-        return child().equals(rrf.child()) && scoreAttr.equals(rrf.score()) && discriminatorAttr.equals(discriminator());
+        return child().equals(rrf.child())
+            && scoreAttr.equals(rrf.scoreAttr)
+            && discriminatorAttr.equals(rrf.discriminatorAttr)
+            && fuseType == rrf.fuseType
+            && Objects.equals(options, rrf.options);
     }
 
     @Override
