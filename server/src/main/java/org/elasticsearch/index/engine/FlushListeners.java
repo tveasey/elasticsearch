@@ -41,6 +41,11 @@ public class FlushListeners implements Closeable {
         this.threadContext = threadContext;
     }
 
+    /**
+     * Completes the listener with the generation of the first commit that includes the location: at once if that commit already
+     * exists, otherwise when it is made. If these listeners are closed and the location is not committed, the listener is failed with
+     * an {@link AlreadyClosedException}; this method does not throw for that.
+     */
     public void addOrNotify(Translog.Location location, ActionListener<Long> listener) {
         requireNonNull(listener, "listener cannot be null");
         requireNonNull(location, "location cannot be null");
@@ -52,25 +57,31 @@ public class FlushListeners implements Closeable {
             return;
         }
         synchronized (this) {
-            if (closed) {
-                throw new IllegalStateException("can't wait for flush on a closed index");
-            }
-            Tuple<Long, Translog.Location> lastCommitAfterSynchronized = lastCommit;
-            if (lastCommitAfterSynchronized != null && lastCommitAfterSynchronized.v2().compareTo(location) >= 0) {
-                // Location already visible, just call the listener
-                listener.onResponse(lastCommitAfterSynchronized.v1());
+            if (closed == false) {
+                Tuple<Long, Translog.Location> lastCommitAfterSynchronized = lastCommit;
+                if (lastCommitAfterSynchronized != null && lastCommitAfterSynchronized.v2().compareTo(location) >= 0) {
+                    // Location already visible, just call the listener
+                    listener.onResponse(lastCommitAfterSynchronized.v1());
+                    return;
+                }
+
+                List<Tuple<Translog.Location, ActionListener<Long>>> listeners = locationCommitListeners;
+                ActionListener<Long> contextPreservingListener = ContextPreservingActionListener.wrapPreservingContext(
+                    listener,
+                    threadContext
+                );
+                if (listeners == null) {
+                    listeners = new ArrayList<>();
+                }
+                // We have a free slot so register the listener
+                listeners.add(new Tuple<>(location, contextPreservingListener));
+                locationCommitListeners = listeners;
                 return;
             }
-
-            List<Tuple<Translog.Location, ActionListener<Long>>> listeners = locationCommitListeners;
-            ActionListener<Long> contextPreservingListener = ContextPreservingActionListener.wrapPreservingContext(listener, threadContext);
-            if (listeners == null) {
-                listeners = new ArrayList<>();
-            }
-            // We have a free slot so register the listener
-            listeners.add(new Tuple<>(location, contextPreservingListener));
-            locationCommitListeners = listeners;
         }
+        // Closed: fail the listener as close() fails the ones already registered. Callers run inside refresh callbacks that swallow
+        // exceptions, so throwing here would leave the listener uncompleted.
+        listener.onFailure(new AlreadyClosedException("shard is closed"));
     }
 
     public void afterFlush(final long generation, final Translog.Location lastCommitLocation) {

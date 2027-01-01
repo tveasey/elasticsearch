@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.support.replication;
 
+import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.admin.indices.flush.FlushRequest;
@@ -41,12 +42,14 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -179,6 +182,80 @@ public class PostWriteRefreshTests extends IndexShardTestCase {
             releasable.close();
         } finally {
             closeShards(primary, primary);
+        }
+    }
+
+    /**
+     * A wait_for write on a primary that is not searchable must be answered even when the engine closes while the refresh
+     * listeners are being fired. Two wait_for writes are pending; the callback of the first is slow, and the engine fails
+     * while the refresh thread is inside it. The second write's callback then asks the closed engine for a flush listener.
+     */
+    public void testWaitUntilAnsweredWhenEngineClosesWhileFiringRefreshListeners() throws Exception {
+        final IndexShard primary = spy(newShard(true));
+        recoverShardFromStore(primary);
+        try {
+            ShardRouting routing = ShardRouting.newUnassigned(
+                primary.shardId(),
+                true,
+                RecoverySource.EmptyStoreRecoverySource.INSTANCE,
+                new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, ""),
+                ShardRouting.Role.INDEX_ONLY,
+                RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            );
+            Engine.IndexResult first = indexDoc(primary, "_doc", "0");
+            Engine.IndexResult second = indexDoc(primary, "_doc", "1");
+            when(primary.routingEntry()).thenReturn(routing);
+
+            final CountDownLatch firstCallbackEntered = new CountDownLatch(1);
+            final CountDownLatch releaseFirstCallback = new CountDownLatch(1);
+            primary.addRefreshListener(first.getTranslogLocation(), forced -> {
+                firstCallbackEntered.countDown();
+                safeAwait(releaseFirstCallback);
+            });
+
+            PlainActionFuture<Boolean> f = new PlainActionFuture<>();
+            new PostWriteRefresh(transportService).refreshShard(
+                WriteRequest.RefreshPolicy.WAIT_UNTIL,
+                primary,
+                second.getTranslogLocation(),
+                f,
+                postWriteRefreshTimeout
+            );
+            assertFalse(f.isDone());
+
+            final Engine engine = primary.getEngineOrNull();
+            final Thread refresher = new Thread(() -> {
+                try {
+                    primary.refresh("test");
+                } catch (AlreadyClosedException e) {
+                    // the engine closed under the refresh
+                }
+            }, "test-refresh");
+            refresher.start();
+            safeAwait(firstCallbackEntered);
+
+            final Thread failer = new Thread(() -> {
+                try {
+                    engine.failEngine("test", new IOException("simulated"));
+                } catch (AssertionError e) {
+                    // IndexShardTestCase's shard failure handler rejects every engine failure; the engine is closed by then
+                }
+            }, "test-fail-engine");
+            failer.start();
+            // the engine closes its flush listeners first, then waits for the refresh in flight
+            assertBusy(() -> assertTrue(failer.getState() != Thread.State.RUNNABLE && failer.getState() != Thread.State.NEW));
+
+            releaseFirstCallback.countDown();
+            refresher.join(TimeUnit.SECONDS.toMillis(30));
+            failer.join(TimeUnit.SECONDS.toMillis(30));
+
+            // the write is answered, with the failure a closed engine gives; a timeout here means it was never answered
+            assertThat(
+                expectThrows(Exception.class, () -> f.actionGet(TimeValue.timeValueSeconds(30))),
+                instanceOf(AlreadyClosedException.class)
+            );
+        } finally {
+            closeShard(primary, false);
         }
     }
 

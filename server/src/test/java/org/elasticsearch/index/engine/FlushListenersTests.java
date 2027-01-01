@@ -92,7 +92,11 @@ public class FlushListenersTests extends ESTestCase {
 
             expectThrows(AlreadyClosedException.class, future::actionGet);
 
-            expectThrows(IllegalStateException.class, () -> flushListeners.addOrNotify(waitLocation, new PlainActionFuture<>()));
+            // a listener added after close is failed like the ones that were waiting, it is not thrown at
+            PlainActionFuture<Long> afterClose = new PlainActionFuture<>();
+            flushListeners.addOrNotify(waitLocation, afterClose);
+            assertTrue(afterClose.isDone());
+            expectThrows(AlreadyClosedException.class, afterClose::actionGet);
         }
     }
 }
