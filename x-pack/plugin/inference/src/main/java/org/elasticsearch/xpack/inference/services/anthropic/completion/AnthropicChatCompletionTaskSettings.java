@@ -148,7 +148,7 @@ public class AnthropicChatCompletionTaskSettings implements TaskSettings {
         }
 
         if (topK != null) {
-            builder.field(TOP_P_FIELD, topK);
+            builder.field(TOP_K_FIELD, topK);
         }
 
         builder.endObject();

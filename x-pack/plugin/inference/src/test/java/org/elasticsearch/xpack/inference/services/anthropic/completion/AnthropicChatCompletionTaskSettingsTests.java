@@ -10,9 +10,15 @@ package org.elasticsearch.xpack.inference.services.anthropic.completion;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.ValidationException;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
 import org.elasticsearch.xpack.inference.services.anthropic.AnthropicServiceFields;
@@ -75,6 +81,27 @@ public class AnthropicChatCompletionTaskSettingsTests extends AbstractBWCWireSer
 
     public static AnthropicChatCompletionTaskSettings createRandom() {
         return new AnthropicChatCompletionTaskSettings(randomNonNegativeInt(), randomDouble(), randomDouble(), randomInt());
+    }
+
+    /**
+     * Task settings are stored by writing them with toXContent and loaded again with the persistent parse context.
+     */
+    public void testTopKSurvivesStorage() throws IOException {
+        var settings = new AnthropicChatCompletionTaskSettings(100, null, null, 5);
+        assertThat(storeAndLoad(settings), is(settings));
+    }
+
+    public void testTopPAndTopKSurviveStorage() throws IOException {
+        var settings = new AnthropicChatCompletionTaskSettings(100, null, 0.5, 5);
+        assertThat(storeAndLoad(settings), is(settings));
+    }
+
+    private static AnthropicChatCompletionTaskSettings storeAndLoad(AnthropicChatCompletionTaskSettings settings) throws IOException {
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            settings.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            Map<String, Object> stored = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            return AnthropicChatCompletionTaskSettings.fromMap(new HashMap<>(stored), ConfigurationParseContext.PERSISTENT);
+        }
     }
 
     public void testIsEmpty() {
