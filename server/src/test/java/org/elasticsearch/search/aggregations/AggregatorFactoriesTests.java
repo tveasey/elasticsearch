@@ -471,6 +471,48 @@ public class AggregatorFactoriesTests extends ESTestCase {
         assertSame(rewritten, secondRewritten);
     }
 
+    /**
+     * When only some of the siblings change on rewrite, the rewritten builder keeps every sibling, in the original order, and
+     * the siblings that did not change are the same instances.
+     */
+    public void testRewriteKeepsUnchangedSiblingsInOrder() throws Exception {
+        BytesReference bytesReference;
+        try (XContentBuilder builder = XContentFactory.contentBuilder(randomFrom(XContentType.values()))) {
+            builder.startObject();
+            {
+                builder.startObject("terms");
+                {
+                    builder.array("title", "foo");
+                }
+                builder.endObject();
+            }
+            builder.endObject();
+            bytesReference = BytesReference.bytes(builder);
+        }
+        FilterAggregationBuilder first = new FilterAggregationBuilder("first", new MatchAllQueryBuilder());
+        FilterAggregationBuilder changing = new FilterAggregationBuilder("changing", new WrapperQueryBuilder(bytesReference));
+        FilterAggregationBuilder last = new FilterAggregationBuilder("last", new MatchAllQueryBuilder());
+        BucketScriptPipelineAggregationBuilder pipelineAgg = new BucketScriptPipelineAggregationBuilder("const", new Script("1"));
+        AggregatorFactories.Builder builder = new AggregatorFactories.Builder().addAggregator(first)
+            .addAggregator(changing)
+            .addAggregator(last)
+            .addPipelineAggregator(pipelineAgg);
+
+        AggregatorFactories.Builder rewritten = builder.rewrite(new QueryRewriteContext(parserConfig(), null, () -> 0L));
+        assertNotSame(builder, rewritten);
+        List<AggregationBuilder> aggregations = List.copyOf(rewritten.getAggregatorFactories());
+        assertEquals(3, aggregations.size());
+        assertSame(first, aggregations.get(0));
+        assertEquals("changing", aggregations.get(1).getName());
+        assertThat(((FilterAggregationBuilder) aggregations.get(1)).getFilter(), instanceOf(TermsQueryBuilder.class));
+        assertSame(last, aggregations.get(2));
+        assertEquals(1, rewritten.getPipelineAggregatorFactories().size());
+        assertSame(pipelineAgg, rewritten.getPipelineAggregatorFactories().iterator().next());
+
+        // nothing changes on a second rewrite, so the same builder comes back
+        assertSame(rewritten, rewritten.rewrite(new QueryRewriteContext(parserConfig(), null, () -> 0L)));
+    }
+
     public void testRewritePipelineAggregationUnderAggregation() throws Exception {
         FilterAggregationBuilder filterAggBuilder = new FilterAggregationBuilder("titles", new MatchAllQueryBuilder()).subAggregation(
             new RewrittenPipelineAggregationBuilder()

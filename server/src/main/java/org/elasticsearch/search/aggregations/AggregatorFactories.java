@@ -710,21 +710,55 @@ public class AggregatorFactories {
          * returned otherwise the builder will be rewritten infinitely.
          */
         public Builder rewrite(QueryRewriteContext context) throws IOException {
-            boolean changed = false;
-            Builder newBuilder = new Builder();
-
+            // Rewriting usually changes nothing, and this runs for every node of the aggregation tree on every rewrite of a search
+            // request, so the rewritten children are only collected, and a new builder only created, once one of them has changed.
+            List<AggregationBuilder> rewrittenAggregations = null;
+            int position = 0;
             for (AggregationBuilder builder : aggregationBuilders) {
                 AggregationBuilder result = Rewriteable.rewrite(builder, context);
-                newBuilder.addAggregator(result);
-                changed |= result != builder;
+                if (rewrittenAggregations == null && result != builder) {
+                    rewrittenAggregations = new ArrayList<>(aggregationBuilders.size());
+                    for (AggregationBuilder unchanged : aggregationBuilders) {
+                        if (rewrittenAggregations.size() == position) {
+                            break;
+                        }
+                        rewrittenAggregations.add(unchanged);
+                    }
+                }
+                if (rewrittenAggregations != null) {
+                    rewrittenAggregations.add(result);
+                }
+                position++;
             }
+            List<PipelineAggregationBuilder> rewrittenPipelines = null;
+            position = 0;
             for (PipelineAggregationBuilder builder : pipelineAggregatorBuilders) {
                 PipelineAggregationBuilder result = Rewriteable.rewrite(builder, context);
-                newBuilder.addPipelineAggregator(result);
-                changed |= result != builder;
+                if (rewrittenPipelines == null && result != builder) {
+                    rewrittenPipelines = new ArrayList<>(pipelineAggregatorBuilders.size());
+                    for (PipelineAggregationBuilder unchanged : pipelineAggregatorBuilders) {
+                        if (rewrittenPipelines.size() == position) {
+                            break;
+                        }
+                        rewrittenPipelines.add(unchanged);
+                    }
+                }
+                if (rewrittenPipelines != null) {
+                    rewrittenPipelines.add(result);
+                }
+                position++;
             }
-
-            return changed ? newBuilder : this;
+            if (rewrittenAggregations == null && rewrittenPipelines == null) {
+                return this;
+            }
+            Builder newBuilder = new Builder();
+            for (AggregationBuilder builder : rewrittenAggregations == null ? aggregationBuilders : rewrittenAggregations) {
+                newBuilder.addAggregator(builder);
+            }
+            for (PipelineAggregationBuilder builder : rewrittenPipelines == null ? pipelineAggregatorBuilders : rewrittenPipelines) {
+                newBuilder.addPipelineAggregator(builder);
+            }
+            return newBuilder;
         }
 
         /**
