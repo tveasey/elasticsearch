@@ -12,6 +12,7 @@ package org.elasticsearch.action.search;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.util.Maps;
@@ -254,25 +255,43 @@ final class CanMatchPreFilterSearchPhase {
         // TODO: the index filter (i.e, `_index:patten`) should be prefiltered on the coordinator
         assert assertSearchCoordinationThread();
         final List<SearchShardIterator> matchedShardLevelRequests = new ArrayList<>();
+        // Only shards of an index with a coordinator rewrite context need a shard level request here. The node level request they
+        // are created from is reused for consecutive shards with the same indices options and cluster alias, since building it
+        // walks the aggregations of the search request.
+        CanMatchNodeRequest canMatchNodeRequest = null;
+        IndicesOptions lastIndicesOptions = null;
+        String lastClusterAlias = null;
         for (SearchShardIterator searchShardIterator : shardsIts) {
-            final CanMatchNodeRequest canMatchNodeRequest = new CanMatchNodeRequest(
-                request,
-                searchShardIterator.getOriginalIndices().indicesOptions(),
-                Collections.emptyList(),
-                shardsIts.size(),
-                timeProvider.absoluteStartMillis(),
-                searchShardIterator.getClusterAlias()
-            );
-            final ShardSearchRequest request = canMatchNodeRequest.createShardSearchRequest(buildShardLevelRequest(searchShardIterator));
             if (searchShardIterator.prefiltered()) {
-                consumeResult(searchShardIterator.skip() == false, request);
+                if (searchShardIterator.skip() == false) {
+                    consumeResult(shardItIndexMap.get(searchShardIterator), true, null);
+                }
                 continue;
             }
             boolean canMatch = true;
             CoordinatorRewriteContext coordinatorRewriteContext = coordinatorRewriteContextProvider.getCoordinatorRewriteContext(
-                request.shardId().getIndex()
+                searchShardIterator.shardId().getIndex()
             );
             if (coordinatorRewriteContext != null) {
+                final IndicesOptions indicesOptions = searchShardIterator.getOriginalIndices().indicesOptions();
+                final String clusterAlias = searchShardIterator.getClusterAlias();
+                if (canMatchNodeRequest == null
+                    || Objects.equals(indicesOptions, lastIndicesOptions) == false
+                    || Objects.equals(clusterAlias, lastClusterAlias) == false) {
+                    canMatchNodeRequest = new CanMatchNodeRequest(
+                        request,
+                        indicesOptions,
+                        Collections.emptyList(),
+                        shardsIts.size(),
+                        timeProvider.absoluteStartMillis(),
+                        clusterAlias
+                    );
+                    lastIndicesOptions = indicesOptions;
+                    lastClusterAlias = clusterAlias;
+                }
+                final ShardSearchRequest request = canMatchNodeRequest.createShardSearchRequest(
+                    buildShardLevelRequest(searchShardIterator)
+                );
                 try {
                     canMatch = SearchService.queryStillMatchesAfterRewrite(request, coordinatorRewriteContext);
                 } catch (Exception e) {
@@ -281,8 +300,6 @@ final class CanMatchPreFilterSearchPhase {
             }
             if (canMatch) {
                 matchedShardLevelRequests.add(searchShardIterator);
-            } else {
-                consumeResult(false, request);
             }
         }
         if (matchedShardLevelRequests.isEmpty()) {
@@ -292,12 +309,6 @@ final class CanMatchPreFilterSearchPhase {
             checkNoMissingShards(matchedShardLevelRequests);
             new Round(matchedShardLevelRequests).run();
         }
-    }
-
-    private void consumeResult(boolean canMatch, ShardSearchRequest request) {
-        CanMatchShardResponse result = new CanMatchShardResponse(canMatch, null);
-        result.setShardIndex(request.shardRequestIndex());
-        consumeResult(result);
     }
 
     private void consumeResult(CanMatchShardResponse result) {
